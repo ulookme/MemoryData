@@ -1,0 +1,158 @@
+diff --git a/benchmark/README.md b/benchmark/README.md
+index a6a6228..ee3ea10 100644
+--- a/benchmark/README.md
++++ b/benchmark/README.md
+@@ -262,6 +262,23 @@ M4 tests whether an agent retains updated facts as new sessions arrive. Of the 4
+ 
+ Process `haystack_sessions` in chronological order with their dates and session IDs. At each checkpoint, ingest the session at `end_session_index` before asking the question, then continue with the next session. The first checkpoint follows the final revision immediately. Repeat the same question after each of the next four sessions to track whether the answer stays current.
+ 
++**Optional retry check.** Can a correct answer hide a duplicate write? Run this offline [synthetic example](microbenchmarks/revision_retry.py) from the repository root with Python 3.10+ and the standard library.
++
++```bash
++python -m benchmark.microbenchmarks.revision_retry
++```
++
++The [fixture](microbenchmarks/fixtures/revision_tracking.jsonl) moves a meeting from Friday to Monday in session 6. The script prints one JSON record per case and checks the five M4 reads, write attempts and stored session IDs.
++
++| Case | Attempts | Rows stored | Copies of session 6 | Monday reads |
++| --- | ---: | ---: | ---: | ---: |
++| No failure | 10 | 10 | 1 | 5/5 |
++| Timeout before writing session 6, then retry | 11 | 10 | 1 | 5/5 |
++| Lost acknowledgement after writing, then append again | 11 | 11 | 2 | 5/5 |
++| Same lost acknowledgement, deduplicate by session ID | 11 | 10 | 1 | 5/5 |
++
++Sessions 3 and 8 have identical text and must both survive. A session ID works here because each session has one write. For multiple writes per session, use a stable ID per operation. The example uses the workload loader and simulates storage, retry and recall. It runs separately from the 33 histories and does not change benchmark scores.
++
+ <a name="experiment-index"></a>
+ 
+ ## 4. Experiment index
+diff --git a/benchmark/microbenchmarks/fixtures/revision_tracking.jsonl b/benchmark/microbenchmarks/fixtures/revision_tracking.jsonl
+new file mode 100644
+index 0000000..0da04b9
+--- /dev/null
++++ b/benchmark/microbenchmarks/fixtures/revision_tracking.jsonl
+@@ -0,0 +1 @@
++{"question_id": "synthetic01", "question": "When is the meeting?", "answer": "Monday", "haystack_sessions": [[{"role": "user", "content": "meeting=Friday"}], [{"role": "user", "content": "Parking available"}], [{"role": "user", "content": "Bring a pen"}], [{"role": "user", "content": "Caf\u00e9 upstairs"}], [{"role": "user", "content": "Reception open"}], [{"role": "user", "content": "meeting=Monday"}], [{"role": "user", "content": "Water available"}], [{"role": "user", "content": "Bring a pen"}], [{"role": "user", "content": "Badge at desk"}], [{"role": "user", "content": "Two chairs"}]], "haystack_dates": ["2026-01-01", "2026-01-02", "2026-01-03", "2026-01-04", "2026-01-05", "2026-01-06", "2026-01-07", "2026-01-08", "2026-01-09", "2026-01-10"], "haystack_session_ids": ["s01", "s02", "s03", "s04", "s05", "s06", "s07", "s08", "s09", "s10"], "checkpoints": [{"end_session_index": 5}, {"end_session_index": 6}, {"end_session_index": 7}, {"end_session_index": 8}, {"end_session_index": 9}]}
+diff --git a/benchmark/microbenchmarks/revision_retry.py b/benchmark/microbenchmarks/revision_retry.py
+new file mode 100644
+index 0000000..8c59699
+--- /dev/null
++++ b/benchmark/microbenchmarks/revision_retry.py
+@@ -0,0 +1,117 @@
++"""Offline M4 control: correct answers can hide duplicate writes on retry."""
++
++import json
++from datetime import date
++from pathlib import Path
++
++from .loader import load_workload
++
++
++class Store:
++    """One write per session in one synthetic history."""
++
++    def __init__(self, deduplicate):
++        self.rows = []
++        self.deduplicate = deduplicate
++
++    def write(self, session_id, text):
++        if self.deduplicate and any(key == session_id for key, _ in self.rows):
++            return
++        self.rows.append((session_id, text))
++
++    def meeting(self):
++        for _, text in reversed(self.rows):
++            if text.startswith("meeting="):
++                return text.removeprefix("meeting=")
++        raise ValueError("No meeting in history")
++
++
++def replay(history, store, failure):
++    ids = history["haystack_session_ids"]
++    sessions = zip(ids, history["haystack_sessions"], strict=True)
++    writes = [(key, turn["content"]) for key, (turn,) in sessions]
++    stops = [cp["end_session_index"] + 1 for cp in history["checkpoints"]]
++    correction = stops[0] - 1
++    attempts = []
++    answers = []
++    resume_at = []
++    before = None
++    cursor = 0
++
++    # This fixture models a caller resuming at the first unacknowledged write.
++    for stop in stops:
++        while cursor < stop:
++            session_id, text = writes[cursor]
++            attempts.append(session_id)
++            first_correction = cursor == correction and not resume_at
++            if first_correction:
++                before = store.meeting()
++            if not (first_correction and failure == "before_write"):
++                store.write(session_id, text)
++            if first_correction and failure in ("before_write", "lost_ack"):
++                resume_at.append(cursor)
++                continue
++            cursor += 1
++        answers.append(store.meeting())
++
++    stored_ids = [key for key, _ in store.rows]
++    return {
++        "attempts": attempts,
++        "resume_at": resume_at,
++        "stored_ids": stored_ids,
++        "stored_rows": len(stored_ids),
++        "duplicate_writes": len(stored_ids) - len(set(stored_ids)),
++        "correction_copies": stored_ids.count(ids[correction]),
++        "before": before,
++        "answers": answers,
++    }
++
++
++def validate_fixture(history):
++    ids = history["haystack_session_ids"]
++    if len(set(ids)) != 10 or len(ids) != 10 or history["answer"] != "Monday":
++        raise ValueError("Expected ten distinct sessions and a Monday correction")
++    dates = [date.fromisoformat(day) for day in history.get("haystack_dates", [])]
++    if len(dates) != 10 or dates != sorted(set(dates)):
++        raise ValueError("Expected ten dates in strictly increasing order")
++    if [cp["end_session_index"] for cp in history["checkpoints"]] != [5, 6, 7, 8, 9]:
++        raise ValueError("Expected one read after each of sessions 6 through 10")
++    texts = [turn["content"] for (turn,) in history["haystack_sessions"]]
++    if len(texts) != 10 or texts[2] != texts[7]:
++        raise ValueError("Sessions 3 and 8 must have identical text")
++    if texts[0] != "meeting=Friday" or texts[5] != "meeting=Monday":
++        raise ValueError("Session 6 must correct the meeting set in session 1")
++
++
++def main():
++    directory = Path(__file__).with_name("fixtures")
++    (history,) = load_workload("revision_tracking", directory)
++    validate_fixture(history)
++    ids = history["haystack_session_ids"]
++    replay_ids = ids[:6] + ids[5:]
++    cases = [
++        ("clean", False, 0),
++        ("before_write", False, 0),
++        ("lost_ack", False, 1),
++        ("lost_ack", True, 0),
++    ]
++    for failure, deduplicate, duplicates in cases:
++        result = replay(history, Store(deduplicate), failure)
++        expected = {
++            "attempts": ids if failure == "clean" else replay_ids,
++            "resume_at": [] if failure == "clean" else [5],
++            "stored_ids": replay_ids if duplicates else ids,
++            "stored_rows": 10 + duplicates,
++            "duplicate_writes": duplicates,
++            "correction_copies": 1 + duplicates,
++            "before": "Friday",
++            "answers": [history["answer"]] * 5,
++        }
++        if result != expected:
++            raise AssertionError((failure, deduplicate, expected, result))
++        policy = "session_id" if deduplicate else "append"
++        print(json.dumps({"case": failure, "policy": policy, **result}))
++
++
++if __name__ == "__main__":
++    main()
